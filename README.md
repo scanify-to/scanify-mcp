@@ -1,5 +1,7 @@
 # Scanify MCP server
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-techkar1m-scanify-mcp-01fc1a63/badge.svg)](https://www.tensorblock.co/mcp/servers/github-techkar1m-scanify-mcp-01fc1a63)
+
 Safety checks for AI agents, run before they open a link, sign in, or pay.
 
 Agents spot phishing when you ask them to. Give one an inbox and a routine task, though, and it will often type the password anyway, because it judges the page after it has already opened it ([1Password's SCAM benchmark](https://1password.com/blog/ai-agent-security-benchmark), Feb 2026). This server gives the agent a check to run first, with an answer it can act on: `ALLOW`, `REVIEW` or `BLOCK`, the reasons, and what to tell the user.
