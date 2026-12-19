@@ -8,7 +8,7 @@
     "source": "github"
   },
   "websiteUrl": "https://scanify.to/developers/agents",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "npm",
@@ -30,11 +30,15 @@
   "remotes": [
     {
       "type": "streamable-http",
+      "url": "https://mcp.scanify.to/account"
+    },
+    {
+      "type": "streamable-http",
       "url": "https://mcp.scanify.to/mcp",
       "headers": [
         {
           "name": "Authorization",
-          "description": "Optional. \"Bearer \" plus a free Scanify key from https://scanify.to/app#/developers raises the daily limits.",
+          "description": "Optional. \"Bearer \" plus a Scanify key from https://scanify.to/app#/developers. Without it, each user gets a small free daily allowance.",
           "isRequired": false,
           "isSecret": true
         }

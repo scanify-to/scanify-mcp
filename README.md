@@ -27,7 +27,24 @@ Two things it does differently from scanners built on VirusTotal or urlscan:
 
 ## Connect
 
-No key and no install needed: point your client at the hosted server.
+No install needed: point your client at the hosted server. There are two addresses with the same tools.
+
+**Signed in, on your Scanify credits.** Use `https://mcp.scanify.to/account`. Your client asks you to sign in to Scanify once, and checks come out of your API & MCP credits, the same ones Web Guardian and the API use. A new account includes 1,000; more are $7 per 10,000.
+
+```json
+{
+  "mcpServers": {
+    "scanify": {
+      "transport": "streamable-http",
+      "url": "https://mcp.scanify.to/account"
+    }
+  }
+}
+```
+
+In Claude Code: `claude mcp add --transport http scanify https://mcp.scanify.to/account`, then `/mcp` and Authenticate. In Antigravity, the field is `serverUrl` instead of `url`. In Claude and ChatGPT, add the address as a custom connector.
+
+**Free, no sign-in.** Use `https://mcp.scanify.to/mcp`:
 
 ```json
 {
@@ -42,7 +59,7 @@ No key and no install needed: point your client at the hosted server.
 
 In Claude Code: `claude mcp add --transport http scanify https://mcp.scanify.to/mcp`
 
-Without a key, each user gets 50 link checks and 10 page checks a day. A [free key](https://scanify.to/app#/developers) gives 1,000 checks a month; send it as `Authorization: Bearer sfy_...`.
+Without signing in, each user gets 50 link checks and 10 page checks a day. A [Scanify key](https://scanify.to/app#/developers) works on either address; send it as `Authorization: Bearer sfy_...`. It spends the same credits as signing in.
 
 ### Run it locally
 
@@ -95,7 +112,7 @@ The full API, response fields and limits are documented at [scanify.to/developer
 
 ## Author
 
-Built and maintained by [Karim Al Anani](https://scanify.to/about), founder of [Scanify](https://scanify.to).
+Built and maintained by [Karim Al Anani](https://scanify.to/karim-al-anani), founder of [Scanify](https://scanify.to).
 
 ## Licence
 

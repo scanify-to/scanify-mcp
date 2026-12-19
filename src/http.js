@@ -1,20 +1,25 @@
 #!/usr/bin/env node
 // Hosted Scanify MCP server over Streamable HTTP (stateless), for clients that
-// connect to a URL instead of running the local stdio server, and for pay-per-call
-// proxies such as xpay that sit in front of a URL.
+// connect to a URL instead of running the local stdio server.
 //
-//   PORT=3002 node src/http.js         POST /mcp, GET /health
+//   PORT=3002 node src/http.js         POST /mcp, POST /account, GET /health
 //
-// Three ways in:
-//   - No token: the free tier. Each user (by IP address) gets a daily
-//     allowance (FREE_LINK_CHECKS_PER_DAY, FREE_PAGE_CHECKS_PER_DAY), all free
-//     use together is capped (FREE_TOTAL_PER_DAY), and the checks run on
-//     SCANIFY_API_KEY. Past the allowance the answer points to MCP_PAID_URL.
-//   - MCP_PROXY_TOKEN: a secret only the pay-per-call proxy (xpay) knows. No
-//     allowance, since the proxy charged for every call; also runs on
-//     SCANIFY_API_KEY, a partner key (API_PARTNER_KEY_IDS on the API). Without
-//     this check, anyone could skip the proxy and use it for free.
-//   - The caller's own Scanify key (sfy_...): runs on that key and its plan.
+// Ways in:
+//   - POST /mcp with no token: the free tier. Each user (by IP address) gets a
+//     daily allowance (FREE_LINK_CHECKS_PER_DAY, FREE_PAGE_CHECKS_PER_DAY), all
+//     free use together is capped (FREE_TOTAL_PER_DAY), and the checks run on
+//     SCANIFY_API_KEY, a partner key. Past the allowance the answer points to
+//     /account.
+//   - POST /account: the same tools, paid from the caller's own Scanify
+//     account, the way the browser extension is. With no token it answers 401
+//     and names scanify.to as the place to sign in (MCP authorization, OAuth
+//     2.1), so clients such as Claude, ChatGPT and Cursor open the sign-in page
+//     themselves. The sign-in token is checked with scanify.to and each call
+//     runs on the partner key on behalf of that account, so the token only
+//     works through this server and the checks come out of the account's
+//     credits.
+//   - Either path with the caller's own Scanify key (sfy_...): runs on that
+//     key and spends its account's credits.
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -22,14 +27,9 @@ import { realpathSync } from 'node:fs';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer as createMcpServer } from './index.js';
 import { createClient, VERSION } from './api.js';
+import { createUsage } from './usage.js';
 
 const MAX_BODY = 1024 * 1024;
-
-function sameSecret(a, b) {
-  const x = Buffer.from(String(a || ''));
-  const y = Buffer.from(String(b || ''));
-  return x.length > 0 && x.length === y.length && crypto.timingSafeEqual(x, y);
-}
 
 function rpcError(res, status, message, code = -32001) {
   res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -53,17 +53,10 @@ function readJson(req) {
   });
 }
 
-/**
- * @param {object} o
- * @param {string} [o.proxyToken]   MCP_PROXY_TOKEN
- * @param {string} [o.partnerKey]   SCANIFY_API_KEY used for proxy-paid calls
- * @param {string} [o.apiUrl]       SCANIFY_API_URL
- * @param {Function} [o.fetchImpl]  for tests
- */
 // ── Free tier ───────────────────────────────────────────────────────────────
 // Callers with no token get a daily allowance per user (by IP address), run
-// on the partner key. Past it, the answer points to the paid address (xpay)
-// or a free Scanify key. FREE_TOTAL_PER_DAY caps all free use together, so
+// on the partner key. Past it, the answer points to /account, where checks
+// come out of the caller's own Scanify credits, or a Scanify key. FREE_TOTAL_PER_DAY caps all free use together, so
 // the free tier can never cost more than that, whatever happens.
 //
 // Defaults (Nov 2026), set against what agent tools give away: Tavily and
@@ -77,6 +70,7 @@ const TOOL_COST = {
   check_links_in_text: ['link', 5],
   check_before_login: ['page', 1],
   check_before_payment: ['page', 1],
+  report_outcome: ['link', 0],
 };
 
 // The caller's address. Railway's edge is the only way in and adds the real
@@ -115,34 +109,104 @@ function toolCalls(body) {
   return (Array.isArray(body) ? body : [body]).filter(m => m && m.method === 'tools/call');
 }
 
-function limitMessage(why, limits, paidUrl) {
+function limitMessage(why, limits, accountUrl) {
   const head = why === 'everyone'
     ? "Scanify's free hosted checks are used up for today."
     : `This user has used today's free Scanify checks (${limits.link} link check${limits.link === 1 ? '' : 's'} and ${limits.page} page check${limits.page === 1 ? '' : 's'} a day).`;
-  const paid = paidUrl ? ` For unlimited checks, connect to ${paidUrl} instead (pay per check, no Scanify account needed).` : '';
-  return `${head}${paid} A free Scanify key also lifts the limit: https://scanify.to/app#/developers. Until then, treat the link as unchecked and do not open it or type anything into it without the user's say-so.`;
+  return `${head} To keep checking, connect to ${accountUrl} instead and sign in with a Scanify account: `
+    + 'the checks then come out of that account\'s Scanify credits, the same ones the Scanify browser extension and API use. '
+    + 'A new account includes 1,000 checks. A Scanify key (https://scanify.to/app#/developers) works too. '
+    + 'Until then, treat the link as unchecked and do not open it or type anything into it without the user\'s say-so.';
+}
+
+// Sign-in tokens are checked with scanify.to (POST /oauth/introspect, with the
+// partner key). An answer is kept for a minute so a busy agent does not ask on
+// every call; the API checks the token again on every paid call anyway, so a
+// token that is revoked stops spending credits at once.
+function createIntrospector({ authBase, partnerKey, fetchImpl, ttlMs = 60_000 }) {
+  const cache = new Map(); // sha256(token) -> { until, info }
+  return async function introspect(token) {
+    const id = crypto.createHash('sha256').update(token).digest('hex');
+    const hit = cache.get(id);
+    if (hit && hit.until > Date.now()) return hit.info;
+    const r = await fetchImpl(authBase + '/oauth/introspect', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${partnerKey}`, 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: new URLSearchParams({ token }).toString(),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!r.ok) throw new Error(`sign-in check answered HTTP ${r.status}`);
+    const raw = await r.json();
+    const info = raw?.active === true && Number.isFinite(raw.exp) ? { active: true, exp: raw.exp, aud: raw.aud } : { active: false };
+    if (cache.size > 5000) { for (const [k, v] of cache) if (v.until <= Date.now()) cache.delete(k); }
+    cache.set(id, { until: info.active ? Math.min(Date.now() + ttlMs, info.exp * 1000) : Date.now() + 10_000, info });
+    return info;
+  };
+}
+
+function challenge(res, metadataUrl, error, description) {
+  const parts = [];
+  if (error) parts.push(`error="${error}"`, `error_description="${description}"`);
+  parts.push(`resource_metadata="${metadataUrl}"`, 'scope="checks"');
+  res.setHeader('WWW-Authenticate', `Bearer ${parts.join(', ')}`);
+  return rpcError(res, 401, description || 'Sign in to Scanify to use this address. Your MCP client should open the sign-in page for you.');
 }
 
 export function createHttpHandler({
-  proxyToken = process.env.MCP_PROXY_TOKEN || '',
   partnerKey = process.env.SCANIFY_API_KEY || '',
-  apiUrl = process.env.SCANIFY_API_URL,
-  paidUrl = process.env.MCP_PAID_URL || '',
+  apiUrl = process.env.SCANIFY_API_URL || 'https://scanify.to/api/v1',
+  // Where people sign in: scanify.to, the API's own address.
+  authUrl = process.env.SCANIFY_AUTH_URL || new URL(apiUrl).origin,
+  // This server's own public address, for the sign-in metadata.
+  publicUrl = process.env.MCP_PUBLIC_URL || 'https://mcp.scanify.to',
   freeLimits = {
     link: Number(process.env.FREE_LINK_CHECKS_PER_DAY) || 50,
     page: Number(process.env.FREE_PAGE_CHECKS_PER_DAY) || 10,
     total: Number(process.env.FREE_TOTAL_PER_DAY) || 10000,
   },
   fetchImpl,
+  usage = createUsage(),
 } = {}) {
   const allowance = createAllowance(freeLimits);
+  const origin = publicUrl.replace(/\/+$/, '');
+  const authBase = authUrl.replace(/\/+$/, '');
+  const accountUrl = origin + '/account';
+  const metadataUrl = origin + '/.well-known/oauth-protected-resource/account';
+  const introspect = createIntrospector({ authBase, partnerKey, fetchImpl: fetchImpl || globalThis.fetch });
+  // RFC 9728: what /account is and where to sign in for it. Read by MCP
+  // clients after the 401, so it is open to every origin.
+  const resourceMetadata = JSON.stringify({
+    resource: accountUrl,
+    authorization_servers: [authBase],
+    scopes_supported: ['checks'],
+    bearer_methods_supported: ['header'],
+    resource_name: 'Scanify',
+    resource_documentation: 'https://scanify.to/developers/agents',
+  });
   return async function handle(req, res) {
+    const hostname = (req.headers.host || '').split(':')[0].toLowerCase();
+    if (hostname === 'www.scanify.to') {
+      const pathAndQuery = req.url.startsWith('/') ? req.url : '/';
+      res.writeHead(308, { Location: 'https://scanify.to' + pathAndQuery });
+      return res.end();
+    }
     const path = (req.url || '/').split('?')[0];
+    // Anonymous usage counts (see usage.js). Public: totals only.
+    if (path === '/stats' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify(usage.snapshot(), null, 2));
+    }
     if (path === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, version: VERSION, free: !!partnerKey, proxy: !!(proxyToken && partnerKey) }));
+      return res.end(JSON.stringify({ ok: true, version: VERSION, free: !!partnerKey, signin: !!partnerKey }));
     }
-    if (path !== '/mcp') return rpcError(res, 404, 'Not found. The MCP endpoint is /mcp.', -32601);
+    if (path === '/.well-known/oauth-protected-resource' || path === '/.well-known/oauth-protected-resource/account') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET', 'Access-Control-Allow-Headers': 'MCP-Protocol-Version' }); return res.end(); }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600' });
+      return res.end(resourceMetadata);
+    }
+    if (path !== '/mcp' && path !== '/account') return rpcError(res, 404, 'Not found. The MCP endpoints are /mcp (free, no sign-in) and /account (signed in).', -32601);
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
       return rpcError(res, 405, 'This server is stateless: send JSON-RPC requests with POST.', -32000);
@@ -152,14 +216,28 @@ export function createHttpHandler({
     const token = /^Bearer\s+/i.test(auth) ? auth.replace(/^Bearer\s+/i, '').trim() : '';
     let apiKey;
     let via;
-    if (proxyToken && partnerKey && sameSecret(token, proxyToken)) { apiKey = partnerKey; via = 'proxy'; }
-    else if (/^sfy_[A-Za-z0-9_-]{10,}$/.test(token)) { apiKey = token; via = 'key'; }
-    else if (!token && partnerKey) { apiKey = partnerKey; via = 'free'; }
-    else {
-      return rpcError(res, 401, token
-        ? 'That Bearer token is not a Scanify key. Leave it out to use the free checks, or get a key at https://scanify.to/app#/developers'
-        : 'Free hosted checks are not available right now. For local setup, see https://scanify.to/developers/agents#local-install');
+    let onBehalfOf = null;
+    if (/^sfy_[A-Za-z0-9_-]{10,}$/.test(token)) { apiKey = token; via = 'key'; }
+    else if (token) {
+      // A sign-in token from scanify.to. Checked before anything runs, so a
+      // client whose token has run out is told to refresh it (401), not
+      // handed a tool error.
+      if (!partnerKey || token.length > 512 || !/^[\x21-\x7e]+$/.test(token)) return challenge(res, metadataUrl, 'invalid_token', 'That token is not a Scanify sign-in. Sign in again.');
+      let info;
+      try { info = await introspect(token); }
+      catch (e) {
+        console.error('[scanify-mcp http] sign-in check failed:', e?.message || e);
+        return rpcError(res, 503, 'Scanify could not check the sign-in just now. Try again in a minute.', -32000);
+      }
+      const ours = [accountUrl, origin + '/mcp'];
+      if (!info.active || (info.aud && !ours.includes(String(info.aud).replace(/\/+$/, '')))) {
+        return challenge(res, metadataUrl, 'invalid_token', 'The Scanify sign-in has expired or was removed. Sign in again.');
+      }
+      apiKey = partnerKey; via = 'account'; onBehalfOf = token;
     }
+    else if (path === '/account') return challenge(res, metadataUrl);
+    else if (partnerKey) { apiKey = partnerKey; via = 'free'; }
+    else return rpcError(res, 401, 'Free hosted checks are not available right now. For local setup, see https://scanify.to/developers/agents#local-install');
 
     let body;
     try { body = await readJson(req); }
@@ -176,7 +254,8 @@ export function createHttpHandler({
         }
         const why = allowance.take(ip, units);
         if (why) {
-          const text = limitMessage(why, allowance.limits, paidUrl);
+          usage.record({ body, via, ip, userAgent: req.headers['user-agent'], limited: true });
+          const text = limitMessage(why, allowance.limits, accountUrl);
           const answer = calls.map(c => ({ jsonrpc: '2.0', id: c.id, result: { isError: true, content: [{ type: 'text', text }] } }));
           res.writeHead(200, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify(Array.isArray(body) ? answer : answer[0]));
@@ -184,13 +263,19 @@ export function createHttpHandler({
       }
     }
 
-    // Free and proxy calls all run on the partner key; this tells the API
-    // which end user each one is for, so its sightings count people, not us.
-    const endCaller = via === 'key' ? null : crypto.createHash('sha256').update('scanify-mcp|' + ip).digest('base64url').slice(0, 16);
+    usage.record({ body, via, ip, userAgent: req.headers['user-agent'] });
+
+    // Free calls all run on the partner key; this tells the API which end user
+    // each one is for, so its sightings count people, not us. Signed-in calls
+    // name the account to charge instead.
+    const endCaller = via === 'free' ? crypto.createHash('sha256').update('scanify-mcp|' + ip).digest('base64url').slice(0, 16) : null;
+    const extraHeaders = {};
+    if (endCaller) extraHeaders['X-Scanify-End-Caller'] = endCaller;
+    if (onBehalfOf) extraHeaders['X-Scanify-On-Behalf-Of'] = onBehalfOf;
     const client = createClient({
       baseUrl: apiUrl, apiKey, fetchImpl,
-      clientName: `scanify-mcp-hosted/${VERSION}${via === 'proxy' ? ' (proxy)' : via === 'free' ? ' (free)' : ''}`,
-      extraHeaders: endCaller ? { 'X-Scanify-End-Caller': endCaller } : {},
+      clientName: `scanify-mcp-hosted/${VERSION}${via === 'account' ? ' (account)' : via === 'free' ? ' (free)' : ''}`,
+      extraHeaders,
     });
     const server = createMcpServer(client);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
@@ -213,6 +298,6 @@ if (invokedDirectly) {
   const handler = createHttpHandler();
   http.createServer((req, res) => { handler(req, res).catch(() => { if (!res.headersSent) rpcError(res, 500, 'Internal error', -32603); }); })
     .listen(port, process.env.HOST || '::', () => {
-      console.log(`scanify-mcp ${VERSION} (Streamable HTTP) on :${port}/mcp, proxy payments ${process.env.MCP_PROXY_TOKEN && process.env.SCANIFY_API_KEY ? 'on' : 'off'}`);
+      console.log(`scanify-mcp ${VERSION} (Streamable HTTP) on :${port}, /mcp free and /account sign-in ${process.env.SCANIFY_API_KEY ? 'on' : 'off'}`);
     });
 }

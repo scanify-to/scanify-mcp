@@ -67,6 +67,8 @@ export function createClient({
     checkPayment: (url, { merchant, officialDomains, visit } = {}) =>
       request('POST', '/check/payment', { body: { url, merchant, official_domains: officialDomains, visit }, timeoutMs: 45000 }),
     extract: text => request('POST', '/extract', { body: { text }, timeoutMs: 45000 }),
+    reportOutcome: (checkId, outcome, comment) =>
+      request('POST', '/report_outcome', { body: { check_id: checkId, outcome, comment }, timeoutMs: 15000 }),
   };
 }
 

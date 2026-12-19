@@ -10,7 +10,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { createClient, findLinks, ScanifyError, VERSION } from './api.js';
-import { formatLink, formatPage, formatExtract } from './format.js';
+import { formatLink, formatPage, formatExtract, formatOutcome } from './format.js';
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const visit = z.enum(['auto', 'never', 'always']).optional()
@@ -100,6 +100,26 @@ export function createServer(client = createClient()) {
       const results = await Promise.all(urls.map(u => client.checkLink(u).catch(e => ({ url: u, error: { message: e.message } }))));
       return text(formatExtract({ count: results.length, results, truncated: findLinks(body, 6).length > 5 }));
     } catch (e) { return failed(e); }
+  });
+
+  server.registerTool('report_outcome', {
+    title: 'Report what happened after a page check',
+    description:
+      'After check_before_login or check_before_payment, tell Scanify what happened next, using the check_id it returned. '
+      + 'Call it once you know: the user confirmed the page was a fake (user_confirmed_phish), the user said it was real and went '
+      + 'ahead (user_overrode_legit), you stopped without typing anything (agent_aborted), the sign-in or payment went through '
+      + 'and was fine (completed_safe), Scanify\'s warning was wrong (false_positive), or Scanify said allow and it was a scam '
+      + '(missed_threat). Free. It sends only the check_id, the outcome and an optional short comment: never put passwords, '
+      + 'card details or personal information in the comment.',
+    inputSchema: {
+      check_id: z.string().min(8).max(64).describe('The check_id from check_before_login or check_before_payment'),
+      outcome: z.enum(['user_confirmed_phish', 'user_overrode_legit', 'agent_aborted', 'completed_safe', 'false_positive', 'missed_threat']),
+      comment: z.string().max(500).optional().describe('Optional, short, with no personal information'),
+    },
+    annotations: { title: 'Report outcome', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  }, async ({ check_id: checkId, outcome, comment }) => {
+    try { return text(formatOutcome(await client.reportOutcome(checkId, outcome, comment))); }
+    catch (e) { return failed(e); }
   });
 
   return server;

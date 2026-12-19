@@ -75,7 +75,17 @@ export function formatPage(r) {
     if (s) lines.push(s);
   }
   lines.push(`safe_to_enter: ${r.safe_to_enter ? 'yes' : 'no'}`);
+  if (r.check_id) {
+    lines.push(`check_id: ${r.check_id} (signed receipt: ${r.verdict_receipt?.key_id || 'Ed25519'}). `
+      + 'When you know what happened next, call report_outcome with this check_id.');
+  }
   return lines.join('\n');
+}
+
+export function formatOutcome(r) {
+  if (r.duplicate) return `Already recorded: ${r.outcome} for ${r.check_id}.`;
+  const what = { kit_confirmed: ' It confirmed a phishing kit Scanify will now catch on other domains.', confirmed: ' It confirmed what the sandbox found.' }[r.effect] || '';
+  return `Recorded: ${r.outcome} for ${r.check_id}. Thank you.${what}`;
 }
 
 export function formatExtract(r) {

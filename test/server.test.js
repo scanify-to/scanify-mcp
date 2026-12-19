@@ -35,6 +35,10 @@ function fakeApi(calls) {
     checkLogin: async (url, opts) => { calls.push(['login', url, opts]); return BLOCKED_LOGIN; },
     checkPayment: async (url, opts) => { calls.push(['payment', url, opts]); return { ...BLOCKED_LOGIN, intent: 'payment' }; },
     extract: async () => { throw new Error('needs a key'); },
+    reportOutcome: async (checkId, outcome, comment) => {
+      calls.push(['outcome', checkId, outcome, comment]);
+      return { check_id: checkId, outcome, recorded: true, duplicate: false, effect: 'kit_confirmed', reporter_weight: 0.6 };
+    },
   };
 }
 
@@ -46,11 +50,30 @@ async function connect(api) {
   return client;
 }
 
-test('lists the four tools, all read-only', async () => {
+test('lists the five tools: four read-only checks, and report_outcome', async () => {
   const client = await connect(fakeApi([]));
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map(t => t.name).sort(), ['check_before_login', 'check_before_payment', 'check_link', 'check_links_in_text']);
-  for (const t of tools) assert.equal(t.annotations.readOnlyHint, true, t.name);
+  assert.deepEqual(tools.map(t => t.name).sort(), ['check_before_login', 'check_before_payment', 'check_link', 'check_links_in_text', 'report_outcome']);
+  for (const t of tools) {
+    assert.equal(t.annotations.readOnlyHint, t.name !== 'report_outcome', t.name);
+    assert.equal(t.annotations.destructiveHint, false, t.name);
+  }
+});
+
+test('a page check shows its check_id, and report_outcome sends it back', async () => {
+  const calls = [];
+  const api = fakeApi(calls);
+  api.checkLogin = async () => ({ ...BLOCKED_LOGIN, check_id: 'chk_abcdefghijklmnop1234', verdict_receipt: { key_id: 'sfy_ed25519_0123456789abcdef' } });
+  const client = await connect(api);
+  const page = await client.callTool({ name: 'check_before_login', arguments: { url: 'https://paypa1-secure.com/signin', brand: 'PayPal' } });
+  assert.match(page.content[0].text, /check_id: chk_abcdefghijklmnop1234/);
+  assert.match(page.content[0].text, /call report_outcome/);
+  const r = await client.callTool({ name: 'report_outcome', arguments: { check_id: 'chk_abcdefghijklmnop1234', outcome: 'user_confirmed_phish' } });
+  assert.deepEqual(calls.at(-1), ['outcome', 'chk_abcdefghijklmnop1234', 'user_confirmed_phish', undefined]);
+  assert.match(r.content[0].text, /^Recorded: user_confirmed_phish/);
+  assert.match(r.content[0].text, /phishing kit/);
+  const bad = await client.callTool({ name: 'report_outcome', arguments: { check_id: 'chk_abcdefghijklmnop1234', outcome: 'maybe' } });
+  assert.equal(bad.isError, true);
 });
 
 test('check_before_login passes the brand and puts the decision first', async () => {
