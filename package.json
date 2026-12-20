@@ -1,6 +1,6 @@
 {
   "name": "scanify-mcp",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "description": "Link and page safety checks for AI agents, as an MCP server: check a link before opening it, and check a page before typing a password or card details into it. Links are never shared with third-party scanners.",
   "license": "MIT",
   "author": {

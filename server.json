@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://scanify.to/developers/agents",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "scanify-mcp",
-      "version": "0.1.0",
+      "version": "0.2.1",
       "transport": {
         "type": "stdio"
       },
