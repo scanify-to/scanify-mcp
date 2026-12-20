@@ -74,18 +74,26 @@ export function createClient({
 
 // Links in free text, for when no key is set (/extract needs one). Same idea
 // as the server's extractor, kept simple: http(s) links and bare domains.
+//
+// The regex runs on one stretch of link characters at a time, and on at most
+// its first 2,048: over a whole message, text such as "a.a.a.a..." made it
+// backtrack so much that 100 KB held the server for seconds.
+const LINK = /\bhttps?:\/\/[^\s<>"'()[\]{}]+|\b(?:[a-z0-9-]+\.)+[a-z]{2,24}(?:\/[^\s<>"'()[\]{}]*)?/gi;
+const STRETCH = /[^\s<>"'()[\]{}]+/g;
 export function findLinks(text, max = 5) {
+  const s = String(text || '');
   const out = [];
   const seen = new Set();
-  const re = /\bhttps?:\/\/[^\s<>"'()[\]{}]+|\b(?:[a-z0-9-]+\.)+[a-z]{2,24}(?:\/[^\s<>"'()[\]{}]*)?/gi;
-  for (const m of String(text || '').matchAll(re)) {
-    const u = m[0].replace(/[.,;:!?)\]]+$/, '');
-    if (text[m.index - 1] === '@') continue; // the domain of an email address
-    const key = u.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(u);
-    if (out.length >= max) break;
+  for (const run of s.matchAll(STRETCH)) {
+    for (const m of run[0].slice(0, 2048).matchAll(LINK)) {
+      if (s[run.index + m.index - 1] === '@') continue; // the domain of an email address
+      const u = m[0].replace(/[.,;:!?)\]]+$/, '');
+      const key = u.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(u);
+      if (out.length >= max) return out;
+    }
   }
   return out;
 }

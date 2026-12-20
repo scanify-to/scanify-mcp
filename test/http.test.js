@@ -20,7 +20,7 @@ const PAGE = {
 const PUBLIC = 'https://mcp.example.test';
 const ACCOUNT = PUBLIC + '/account';
 // Sign-in tokens the fake scanify.to knows: good, expired, and one issued for another server.
-const TOKENS = { 'tok-good-0000': { active: true, exp: Math.floor(Date.now() / 1000) + 3600, aud: ACCOUNT }, 'tok-other-aud': { active: true, exp: Math.floor(Date.now() / 1000) + 3600, aud: 'https://elsewhere.test/mcp' } };
+const TOKENS = { 'tok-good-0000': { active: true, exp: Math.floor(Date.now() / 1000) + 3600, aud: ACCOUNT }, 'tok-other-aud': { active: true, exp: Math.floor(Date.now() / 1000) + 3600, aud: 'https://elsewhere.test/mcp' }, 'tok-no-aud-00': { active: true, exp: Math.floor(Date.now() / 1000) + 3600 } };
 const introspections = [];
 
 const seen = [];
@@ -181,7 +181,7 @@ test('a sign-in token works on /mcp too, and is checked with scanify.to only onc
 
 test('an expired or foreign sign-in gets 401 invalid_token so the client signs in again', async () => {
   const base = await start(PARTNER);
-  for (const token of ['tok-expired', 'tok-other-aud']) {
+  for (const token of ['tok-expired', 'tok-other-aud', 'tok-no-aud-00']) {
     const r = await rpc(base, '/account', { Authorization: `Bearer ${token}` });
     assert.equal(r.status, 401);
     assert.match(r.headers.get('www-authenticate'), /error="invalid_token"/);

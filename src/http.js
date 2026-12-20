@@ -230,7 +230,9 @@ export function createHttpHandler({
         return rpcError(res, 503, 'Scanify could not check the sign-in just now. Try again in a minute.', -32000);
       }
       const ours = [accountUrl, origin + '/mcp'];
-      if (!info.active || (info.aud && !ours.includes(String(info.aud).replace(/\/+$/, '')))) {
+      // Every sign-in scanify.to issues names the server it is for; one
+      // without that, or for another server, is not for this one.
+      if (!info.active || !info.aud || !ours.includes(String(info.aud).replace(/\/+$/, ''))) {
         return challenge(res, metadataUrl, 'invalid_token', 'The Scanify sign-in has expired or was removed. Sign in again.');
       }
       apiKey = partnerKey; via = 'account'; onBehalfOf = token;
