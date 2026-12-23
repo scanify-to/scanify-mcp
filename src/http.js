@@ -6,7 +6,8 @@
 //
 // Ways in:
 //   - POST /mcp with no token: the free tier. Each user (by IP address) gets a
-//     daily allowance (FREE_LINK_CHECKS_PER_DAY, FREE_PAGE_CHECKS_PER_DAY), all
+//     daily allowance (FREE_LINK_CHECKS_PER_DAY, FREE_PAGE_CHECKS_PER_DAY,
+//     FREE_FILE_CHECKS_PER_DAY), all
 //     free use together is capped (FREE_TOTAL_PER_DAY), and the checks run on
 //     SCANIFY_API_KEY, a partner key. Past the allowance the answer points to
 //     /account.
@@ -24,10 +25,14 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer as createMcpServer } from './index.js';
-import { createClient, VERSION } from './api.js';
+import { createClient, inWords, VERSION } from './api.js';
 import { createUsage } from './usage.js';
+
+// The website's own code for this, copied by scripts/sync-rules.mjs.
+const { bareIp, ipKey, trustProxy } = createRequire(import.meta.url)('./rules/clientIp.js');
 
 const MAX_BODY = 1024 * 1024;
 
@@ -65,42 +70,86 @@ function readJson(req) {
 // month per user. Page checks open a real browser, so 10 a day, and each one
 // counts as 5 toward the shared daily total.
 const PAGE_WEIGHT = 5;
+const FILE_WEIGHT = 10;
 const TOOL_COST = {
   check_link: ['link', 1],
   check_links_in_text: ['link', 5],
   check_before_login: ['page', 1],
   check_before_payment: ['page', 1],
   report_outcome: ['link', 0],
+  check_qr_code: ['link', 1],
+  check_ip_address: ['link', 1],
+  // LeakCheck answers one lookup a second for all of Scanify.
+  check_data_breach: ['link', 5],
+  // One a day, the same as scanning a file on the website.
+  check_file: ['file', 1],
+  // Done on this server or free on the API. See createSpeedLimit.
+  my_ip_address: ['link', 0],
+  check_code: ['link', 0],
+  check_markdown: ['link', 0],
+  generate_password: ['link', 0],
+  make_qr_code: ['link', 0],
 };
 
-// The caller's address. Railway's edge is the only way in and adds the real
-// address last, so the right-most X-Forwarded-For entry is the one to trust;
-// anything to its left may have been written by the caller.
-function clientIp(req) {
-  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean);
-  return xff.length ? xff[xff.length - 1] : String(req.socket?.remoteAddress || 'unknown');
+// These cost no credits and no allowance, but they do use this server's
+// processor, so every caller has an hourly limit on them, signed in or not.
+// Counted by address: a made-up sfy_ key is only found out by the API, which
+// these tools never ask.
+const HERE = new Set(['check_code', 'check_markdown', 'check_links_in_text', 'generate_password', 'make_qr_code']);
+function createSpeedLimit(perHour) {
+  let hour = 0;
+  let used = new Map();
+  return (who, n) => {
+    const now = Math.floor(Date.now() / 3_600_000);
+    if (now !== hour) { hour = now; used = new Map(); }
+    const mine = (used.get(who) || 0) + n;
+    if (mine > perHour) return false;
+    used.set(who, mine);
+    return true;
+  };
 }
 
-function createAllowance({ link, page, total }) {
+// The caller's address. Railway's edge writes "<caller>, <CDN node>", so the
+// last entry is the CDN, not the person. Same walk as Express does for the
+// website: from the nearest hop outwards, to the first one not trusted.
+function clientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean);
+  const hops = [String(req.socket?.remoteAddress || 'unknown'), ...xff.reverse()];
+  const at = hops.findIndex((addr, hop) => !trustProxy(addr, hop));
+  return bareIp(hops[at === -1 ? hops.length - 1 : at]);
+}
+
+function createAllowance({ link, page, file = 1, total }) {
   let day = '';
-  let used = new Map(); // ip -> { link, page }
+  let used = new Map(); // ip -> { link, page, file }
   let all = 0;
   return {
-    limits: { link, page, total },
-    // units: { link, page } this request would use. Returns null if allowed
+    limits: { link, page, file, total },
+    // units: { link, page, file } this request would use. Returns null if allowed
     // (and counts it), or the reason it is not: 'user' or 'everyone'.
     take(ip, units) {
       const today = new Date().toISOString().slice(0, 10);
       if (today !== day) { day = today; used = new Map(); all = 0; }
-      const mine = used.get(ip) || { link: 0, page: 0 };
-      const cost = units.link + units.page * PAGE_WEIGHT;
+      const mine = used.get(ip) || { link: 0, page: 0, file: 0 };
+      const cost = units.link + units.page * PAGE_WEIGHT + units.file * FILE_WEIGHT;
+      if (!cost) return null;
       if (all + cost > total) return 'everyone';
-      if (mine.link + units.link > link || mine.page + units.page > page) return 'user';
+      if (mine.link + units.link > link || mine.page + units.page > page || mine.file + units.file > file) return 'user';
       mine.link += units.link;
       mine.page += units.page;
+      mine.file += units.file;
       used.set(ip, mine);
       all += cost;
       return null;
+    },
+    // A file check that ended without an answer ("still scanning, ask again")
+    // does not use up the day's free one. Five tries, so that failing on
+    // purpose is not a way round the limit.
+    fileFailed(ip) {
+      const mine = used.get(ip);
+      if (!mine?.file) return;
+      mine.tries = (mine.tries || 0) + 1;
+      if (mine.tries < file * 5) mine.file--;
     },
   };
 }
@@ -109,14 +158,21 @@ function toolCalls(body) {
   return (Array.isArray(body) ? body : [body]).filter(m => m && m.method === 'tools/call');
 }
 
+// Seconds until the free allowance starts again.
+function untilTomorrow(now = Date.now()) {
+  return (86_400_000 - (now % 86_400_000)) / 1000;
+}
+
+const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
 function limitMessage(why, limits, accountUrl) {
   const head = why === 'everyone'
     ? "Scanify's free hosted checks are used up for today."
-    : `This user has used today's free Scanify checks (${limits.link} link check${limits.link === 1 ? '' : 's'} and ${limits.page} page check${limits.page === 1 ? '' : 's'} a day).`;
+    : `This user has used today's free Scanify checks (${count(limits.link, 'link check')}, ${count(limits.page, 'page check')} and ${count(limits.file, 'file check')} a day).`;
   return `${head} To keep checking, connect to ${accountUrl} instead and sign in with a Scanify account: `
     + 'the checks then come out of that account\'s Scanify credits, the same ones the Scanify browser extension and API use. '
     + 'A new account includes 1,000 checks. A Scanify key (https://scanify.to/app#/developers) works too. '
-    + 'Until then, treat the link as unchecked and do not open it or type anything into it without the user\'s say-so.';
+    + `The free checks come back in ${inWords(untilTomorrow())} (midnight UTC). `
+    + 'Until then, treat what you wanted to check as unchecked: do not open, run or trust it, or type anything into it, without the user\'s say-so.';
 }
 
 // Sign-in tokens are checked with scanify.to (POST /oauth/introspect, with the
@@ -162,12 +218,15 @@ export function createHttpHandler({
   freeLimits = {
     link: Number(process.env.FREE_LINK_CHECKS_PER_DAY) || 50,
     page: Number(process.env.FREE_PAGE_CHECKS_PER_DAY) || 10,
+    file: Number(process.env.FREE_FILE_CHECKS_PER_DAY) || 1,
     total: Number(process.env.FREE_TOTAL_PER_DAY) || 10000,
   },
+  localPerHour = Number(process.env.LOCAL_CALLS_PER_HOUR) || 300,
   fetchImpl,
   usage = createUsage(),
 } = {}) {
   const allowance = createAllowance(freeLimits);
+  const speed = createSpeedLimit(localPerHour);
   const origin = publicUrl.replace(/\/+$/, '');
   const authBase = authUrl.replace(/\/+$/, '');
   const accountUrl = origin + '/account';
@@ -245,23 +304,32 @@ export function createHttpHandler({
     try { body = await readJson(req); }
     catch (e) { return rpcError(res, e.status || 400, e.message, -32700); }
 
-    const ip = clientIp(req);
-    if (via === 'free') {
-      const calls = toolCalls(body);
-      if (calls.length) {
-        const units = { link: 0, page: 0 };
+    const address = clientIp(req);
+    // What limits count under: an IPv6 network counts as one caller.
+    const ip = ipKey(address);
+    const calls = toolCalls(body);
+    if (calls.length) {
+      const refuse = text => {
+        usage.record({ body, via, ip, userAgent: req.headers['user-agent'], limited: true });
+        const answer = calls.map(c => ({ jsonrpc: '2.0', id: c.id, result: { isError: true, content: [{ type: 'text', text }] } }));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify(Array.isArray(body) ? answer : answer[0]));
+      };
+      // A signed-in person is counted by their sign-in: many of them can share
+      // the address of the app they use.
+      const who = via === 'account' ? 'account:' + crypto.createHash('sha256').update(onBehalfOf).digest('hex') : 'ip:' + ip;
+      const here = calls.filter(c => HERE.has(c.params?.name)).length;
+      if (here && !speed(who, here)) {
+        return refuse(`Scanify reads up to ${localPerHour} texts an hour for each user, and this one has reached that. Try again within the hour. Nothing was checked this time.`);
+      }
+      if (via === 'free') {
+        const units = { link: 0, page: 0, file: 0 };
         for (const c of calls) {
           const [bucket, n] = TOOL_COST[c.params?.name] || ['link', 1];
           units[bucket] += n;
         }
         const why = allowance.take(ip, units);
-        if (why) {
-          usage.record({ body, via, ip, userAgent: req.headers['user-agent'], limited: true });
-          const text = limitMessage(why, allowance.limits, accountUrl);
-          const answer = calls.map(c => ({ jsonrpc: '2.0', id: c.id, result: { isError: true, content: [{ type: 'text', text }] } }));
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify(Array.isArray(body) ? answer : answer[0]));
-        }
+        if (why) return refuse(limitMessage(why, allowance.limits, accountUrl));
       }
     }
 
@@ -279,7 +347,7 @@ export function createHttpHandler({
       clientName: `scanify-mcp-hosted/${VERSION}${via === 'account' ? ' (account)' : via === 'free' ? ' (free)' : ''}`,
       extraHeaders,
     });
-    const server = createMcpServer(client);
+    const server = createMcpServer(client, { callerIp: address, onFileFailed: via === 'free' ? () => allowance.fileFailed(ip) : null });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => { transport.close().catch(() => {}); server.close().catch(() => {}); });
     try {

@@ -5,6 +5,18 @@ import { readFileSync } from 'node:fs';
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 export const VERSION = pkg.version;
 
+// "42 seconds", "23 minutes", "4 hours 12 minutes": how long until a limit
+// lifts, so an agent can tell its user, or wait, instead of retrying in a loop.
+export function inWords(seconds) {
+  const s = Math.max(1, Math.ceil(Number(seconds) || 0));
+  const say = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+  if (s < 90) return say(s, 'second');
+  const minutes = Math.ceil(s / 60);
+  if (minutes < 90) return say(minutes, 'minute');
+  const hours = Math.floor(minutes / 60);
+  return say(hours, 'hour') + (minutes % 60 ? ` ${say(minutes % 60, 'minute')}` : '');
+}
+
 export class ScanifyError extends Error {
   constructor(message, { status = 0, code = 'error' } = {}) {
     super(message);
@@ -29,7 +41,8 @@ export function createClient({
     ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
   };
 
-  async function request(method, path, { query, body, timeoutMs = 20000 } = {}) {
+  // body: sent as JSON. bytes: a file, sent as it is, with its name.
+  async function request(method, path, { query, body, bytes, name = 'file', timeoutMs = 20000, what = 'link' } = {}) {
     const qs = query ? '?' + new URLSearchParams(Object.entries(query).filter(([, v]) => v != null && v !== '')) : '';
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
@@ -37,14 +50,15 @@ export function createClient({
     try {
       res = await fetchImpl(base + path + qs, {
         method,
-        headers: body ? { ...headers, 'Content-Type': 'application/json' } : headers,
-        body: body ? JSON.stringify(body) : undefined,
+        headers: bytes ? { ...headers, 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(name.slice(0, 255)) }
+          : body ? { ...headers, 'Content-Type': 'application/json' } : headers,
+        body: bytes || (body ? JSON.stringify(body) : undefined),
         signal: ctl.signal,
       });
     } catch (e) {
       throw new ScanifyError(e.name === 'AbortError'
-        ? 'Scanify did not answer in time. Treat the link as unchecked.'
-        : `Could not reach Scanify (${e.message}). Treat the link as unchecked.`, { code: 'unreachable' });
+        ? `Scanify did not answer in time. Treat the ${what} as unchecked.`
+        : `Could not reach Scanify (${e.message}). Treat the ${what} as unchecked.`, { code: 'unreachable' });
     } finally {
       clearTimeout(timer);
     }
@@ -53,6 +67,8 @@ export function createClient({
     if (!res.ok) {
       const err = data?.error || {};
       let message = err.message || `Scanify answered HTTP ${res.status}.`;
+      const wait = Number(err.retry_after ?? res.headers.get('retry-after'));
+      if (res.status === 429 && wait > 0) message += ` It works again in ${inWords(wait)}; trying sooner will fail too.`;
       if (res.status === 429 && !apiKey) message += ' A free key (https://scanify.to/app#/developers) raises the limit; set it as SCANIFY_API_KEY.';
       throw new ScanifyError(message, { status: res.status, code: err.code || 'http_error' });
     }
@@ -67,6 +83,14 @@ export function createClient({
     checkPayment: (url, { merchant, officialDomains, visit } = {}) =>
       request('POST', '/check/payment', { body: { url, merchant, official_domains: officialDomains, visit }, timeoutMs: 45000 }),
     extract: text => request('POST', '/extract', { body: { text }, timeoutMs: 45000 }),
+    // Just past the API's own limit for a file (50 s), so its answer about a slow scan arrives.
+    checkFileUrl: (url, { visit } = {}) => request('POST', '/check/file', { body: { url, visit }, timeoutMs: 57000, what: 'file' }),
+    checkFile: (bytes, name) => request('POST', '/check/file', { bytes, name, timeoutMs: 57000, what: 'file' }),
+    checkQrUrl: imageUrl => request('POST', '/check/qr', { body: { image_url: imageUrl }, timeoutMs: 40000, what: 'QR code' }),
+    checkQr: bytes => request('POST', '/check/qr', { bytes, timeoutMs: 40000, what: 'QR code' }),
+    checkIp: ip => request('POST', '/check/ip', { body: { ip }, what: 'address' }),
+    whereIs: ip => request('GET', '/ip', { query: { ip }, what: 'address' }),
+    checkBreach: email => request('POST', '/check/breach', { body: { email }, timeoutMs: 45000, what: 'email address' }),
     reportOutcome: (checkId, outcome, comment) =>
       request('POST', '/report_outcome', { body: { check_id: checkId, outcome, comment }, timeoutMs: 15000 }),
   };

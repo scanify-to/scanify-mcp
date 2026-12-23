@@ -34,6 +34,8 @@ async function start(opts) {
       return new Response(JSON.stringify(TOKENS[token] || { active: false }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     seen.push({ url, auth: init.headers.Authorization, client: init.headers['X-Scanify-Client'], end: init.headers['X-Scanify-End-Caller'], onBehalf: init.headers['X-Scanify-On-Behalf-Of'] });
+    const special = opts.answer?.(url, init);
+    if (special) return special;
     return new Response(JSON.stringify(url.includes('/check/') ? PAGE : SAFE), { status: 200, headers: { 'content-type': 'application/json' } });
   };
   const handler = createHttpHandler({ apiUrl: 'http://api.test/v1', publicUrl: PUBLIC, fetchImpl, ...opts });
@@ -92,11 +94,12 @@ test('each user gets their own daily allowance, then is pointed to the signed-in
   assert.match((await link(a)).content[0].text, /^ALLOW/);
   const over = await link(a);
   assert.equal(over.isError, true);
-  assert.match(over.content[0].text, /used today's free Scanify checks \(2 link checks and 1 page check a day\)/);
+  assert.match(over.content[0].text, /used today's free Scanify checks \(2 link checks, 1 page check and 1 file check a day\)/);
   assert.ok(over.content[0].text.includes(ACCOUNT), 'names the signed-in address');
   assert.match(over.content[0].text, /Scanify credits/);
   assert.doesNotMatch(over.content[0].text, /xpay|pay per check/i);
-  assert.match(over.content[0].text, /treat the link as unchecked/);
+  assert.match(over.content[0].text, /treat what you wanted to check as unchecked/);
+  assert.match(over.content[0].text, /The free checks come back in \d+ (second|minute|hour)s?( \d+ minutes?)? \(midnight UTC\)\./);
   // Page checks have their own allowance.
   assert.match((await login(a)).content[0].text, /^ALLOW/);
   assert.equal((await login(a)).isError, true);
@@ -107,14 +110,22 @@ test('each user gets their own daily allowance, then is pointed to the signed-in
   await b.close();
 });
 
-test('the allowance follows the address Railway adds, not one the caller writes', async () => {
+// Railway writes "<caller>, <CDN node>", and the node changes from call to call.
+test('the allowance follows the person, not the CDN node or an address they write themselves', async () => {
   const base = await start({ ...PARTNER, freeLimits: { link: 1, page: 1, total: 1000 } });
-  const a = await connect(base, { ip: '203.0.113.9' });
-  await link(a);
-  await a.close();
-  const spoofed = await connect(base, { ip: '10.9.9.9, 203.0.113.9' });
-  assert.equal((await link(spoofed)).isError, true);
-  await spoofed.close();
+  const refused = async ip => {
+    const c = await connect(base, { ip });
+    const r = await link(c);
+    await c.close();
+    return r.isError === true;
+  };
+  assert.equal(await refused('203.0.113.9, 152.233.15.1'), false);
+  assert.equal(await refused('203.0.113.9, 152.233.68.2'), true, 'the same person through another node');
+  assert.equal(await refused('8.8.4.4, 203.0.113.9, 152.233.15.1'), true, 'a made-up address in front');
+  assert.equal(await refused('203.0.113.10, 152.233.15.1'), false, 'someone else through the same node');
+  assert.equal(await refused('203.0.113.10'), true, 'no CDN in between');
+  assert.equal(await refused('2001:db8:1:200::1, 152.233.15.1'), false);
+  assert.equal(await refused('2001:db8:1:2ff::9, 152.233.15.1'), true, 'another address in the same IPv6 network');
 });
 
 test('all free use together is capped', async () => {
@@ -130,7 +141,7 @@ test('all free use together is capped', async () => {
 test('listing tools is free and never counted', async () => {
   const base = await start({ ...PARTNER, freeLimits: { link: 1, page: 1, total: 1 } });
   const c = await connect(base, { ip: '192.0.2.50' });
-  for (let i = 0; i < 3; i++) assert.equal((await c.listTools()).tools.length, 5);
+  for (let i = 0; i < 3; i++) assert.equal((await c.listTools()).tools.length, 14);
   assert.match((await link(c)).content[0].text, /^ALLOW/);
   await c.close();
 });
@@ -246,4 +257,50 @@ test('the usage log counts apps, tools and routes, and keeps no links or address
   for (const secret of ['203.0.113.77', 'secret-reset', 'token=abc123', 'github.com']) {
     assert.ok(!everything.includes(secret), `"${secret}" must not appear`);
   }
+});
+
+const json = (status, data) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+const say = async (c, name, args = {}) => { const r = await c.callTool({ name, arguments: args }); return { error: !!r.isError, text: r.content.map(p => p.text || '').join('') }; };
+
+test('one free file a day, and a scan that is still running does not use it up', async () => {
+  let slow = true;
+  const base = await start({ ...PARTNER, answer: url => url.endsWith('/check/file') && (slow
+    ? json(503, { error: { code: 'still_scanning', message: 'The scan is still running. Ask again in about 20 seconds.' } })
+    : json(200, { recommendation: 'allow', summary: 'Nothing found.', file: { name: 'a', type: 'PDF', size: 1 }, findings: [] })) });
+  const c = await connect(base, { ip: '198.51.100.40' });
+  const file = () => say(c, 'check_file', { url: 'https://a.example/a.pdf' });
+  assert.match((await file()).text, /still running/);
+  slow = false;
+  assert.match((await file()).text, /^ALLOW/);
+  assert.match((await file()).text, /1 file check a day/);
+  assert.match((await say(c, 'check_link', { url: 'https://github.com/x' })).text, /^ALLOW/, 'links are counted apart');
+  await c.close();
+  // Failing on purpose runs out too.
+  slow = true;
+  const d = await connect(base, { ip: '198.51.100.41' });
+  const answers = [];
+  for (let i = 0; i < 7; i++) answers.push((await say(d, 'check_file', { url: 'https://a.example/a.pdf' })).text);
+  assert.equal(answers.filter(t => /still running/.test(t)).length, 5);
+  assert.match(answers.at(-1), /1 file check a day/);
+  await d.close();
+});
+
+test('tools that run on this server cost no allowance, but everyone has an hourly limit on them', async () => {
+  const base = await start({ ...PARTNER, localPerHour: 3, freeLimits: { link: 1, page: 1, total: 1 } });
+  seen.length = 0;
+  for (const who of [{ ip: '198.51.100.50' }, { ip: '198.51.100.51', token: 'sfy_madeupkey0000000' }, { ip: '198.51.100.52', token: 'tok-good-0000', path: '/account' }]) {
+    const c = await connect(base, who);
+    for (let i = 0; i < 3; i++) assert.match((await say(c, 'make_qr_code', { text: 'hi', format: 'svg' })).text, /^<svg/);
+    const over = await say(c, 'generate_password');
+    assert.ok(over.error && /3 texts an hour/.test(over.text), over.text);
+    await c.close();
+  }
+  assert.equal(seen.length, 0, 'nothing was sent to the API');
+});
+
+test("my_ip_address asks about the caller, not about this server", async () => {
+  const base = await start({ ...PARTNER, answer: url => url.includes('/v1/ip') && json(200, { ip: new URL(url).searchParams.get('ip'), version: 4 }) });
+  const c = await connect(base, { ip: '198.51.100.60, 152.233.15.1' });
+  assert.match((await say(c, 'my_ip_address')).text, /^IP address: 198\.51\.100\.60/);
+  await c.close();
 });

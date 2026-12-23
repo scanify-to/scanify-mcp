@@ -1,6 +1,6 @@
 # Hosted Scanify MCP server (Streamable HTTP). Railway: Root Directory = scanify-mcp.
-# Needs: SCANIFY_API_KEY (partner key) and MCP_PROXY_TOKEN for pay-per-call
-# through a proxy; without them it still serves callers who bring their own key.
+# Needs SCANIFY_API_KEY (partner key) for the free tier and sign-in; without it
+# the server still serves callers who bring their own key. See HOSTING.md.
 FROM node:20-slim
 WORKDIR /app
 ENV NODE_ENV=production

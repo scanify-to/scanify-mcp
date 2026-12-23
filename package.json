@@ -1,7 +1,7 @@
 {
   "name": "scanify-mcp",
-  "version": "0.2.1",
-  "description": "Link and page safety checks for AI agents, as an MCP server: check a link before opening it, and check a page before typing a password or card details into it. Links are never shared with third-party scanners.",
+  "version": "0.3.1",
+  "description": "Safety checks for AI agents, as an MCP server: check links, files, code, Markdown, QR codes and IP addresses before using them, and pages before typing a password or card details. Nothing is shared with VirusTotal or urlscan.",
   "license": "MIT",
   "author": {
     "name": "Karim Al Anani",
@@ -35,6 +35,10 @@
     "src/index.js",
     "src/api.js",
     "src/format.js",
+    "src/reader.js",
+    "src/make.js",
+    "src/more-tools.js",
+    "src/rules/eff-large-wordlist.txt",
     "README.md",
     "LICENSE"
   ],
@@ -48,6 +52,10 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
+    "qrcode-generator": "1.4.4",
     "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "jsqr": "1.4.0"
   }
 }
